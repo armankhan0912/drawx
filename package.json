@@ -7,6 +7,6 @@
     "test": "pnpm --filter server test",
     "test:e2e": "pnpm --filter server test:e2e",
     "benchmark": "pnpm --filter server benchmark",
-    "typecheck": "pnpm --filter server exec tsc --noEmit && pnpm --filter web exec tsc --noEmit"
+    "typecheck": "pnpm --filter server exec tsc --noEmit && pnpm --filter web exec next typegen && pnpm --filter web exec tsc --noEmit"
   }
 }
