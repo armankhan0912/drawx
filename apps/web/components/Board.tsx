@@ -1,21 +1,26 @@
 "use client";
 
 import {
-  serverMessageSchema,
+  applyEdit,
+  type ServerMessage,
   type ClientMessage,
   type Peer,
   type Stroke,
 } from "@drawx/protocol";
+import { connectToRoom } from "../collaboration/connection";
+import { BoardReplica } from "../collaboration/replica";
 import { clamp, coversText, hitTest, measureTextWidth, moveStroke, pointInsideText, textAt } from "../canvas/geometry";
 import { drawSharpText, drawStroke, visibleInViewport } from "../canvas/renderer";
 import { pencilPreview } from "../collaboration/pencil-preview";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 type Point = { x: number; y: number };
 type Camera = { x: number; y: number; zoom: number };
 type Tool = "select" | "pencil" | "eraser" | "line" | "arrow" | "rect" | "diamond" | "ellipse" | "text";
 type PlacedStroke = { stroke: Stroke; index: number };
-type HistoryAction = { type: "add"; stroke: Stroke; index: number } | { type: "erase"; strokes: PlacedStroke[] };
+type HistoryAction = { type: "add"; stroke: Stroke; index: number }
+  | { type: "change"; before: Stroke; after: Stroke }
+  | { type: "erase"; strokes: PlacedStroke[] };
 
 const COLORS = ["#f5f5f5", "#f43f5e", "#f59e0b", "#22c55e", "#38bdf8", "#a78bfa"];
 const WIDTHS = [3, 8];
@@ -27,6 +32,7 @@ const SOCKET_URL = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:4000/ws";
 
 export function Board({ boardId }: { boardId: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const replica = useRef<BoardReplica | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
   const undoRef = useRef<HistoryAction[]>([]);
   const redoRef = useRef<HistoryAction[]>([]);
@@ -46,7 +52,6 @@ export function Board({ boardId }: { boardId: string }) {
   const toolRef = useRef<Tool>("pencil");
   const socketRef = useRef<WebSocket | null>(null);
   const joinedRef = useRef(false);
-  const identityRef = useRef({ id: "", name: "Guest", color: COLORS[0] });
   const lastCursorRef = useRef(0);
   const textPlaceRef = useRef<{ x: number; y: number; fontSize: number; color: string } | null>(null);
   const textIdRef = useRef("");
@@ -60,7 +65,7 @@ export function Board({ boardId }: { boardId: string }) {
   const [zoomPercent, setZoomPercent] = useState(100);
   const [spaceDown, setSpaceDown] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
-  const [connection, setConnection] = useState<"connecting" | "live" | "offline">("connecting");
+  const [connection, setConnection] = useState<"connecting" | "reconnecting" | "live" | "offline">("connecting");
   const [role, setRole] = useState<"owner" | "guest" | null>(null);
   const [collab, setCollab] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -69,6 +74,11 @@ export function Board({ boardId }: { boardId: string }) {
   colorRef.current = color;
   widthRef.current = width;
   toolRef.current = tool;
+
+  const repaint = useEffectEvent(() => redraw());
+  const zoomFromWheel = useEffectEvent((point: Point, factor: number) => zoomAt(point, factor));
+  const undoFromKey = useEffectEvent(() => undo());
+  const redoFromKey = useEffectEvent(() => redo());
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -79,7 +89,7 @@ export function Board({ boardId }: { boardId: string }) {
       const rect = canvas.getBoundingClientRect();
       canvas.width = Math.max(1, Math.round(rect.width * dpr));
       canvas.height = Math.max(1, Math.round(rect.height * dpr));
-      redraw();
+      repaint();
     };
 
     resize();
@@ -103,7 +113,7 @@ export function Board({ boardId }: { boardId: string }) {
     const flush = () => {
       frame = 0;
       if (zooming) {
-        zoomAt(zoomScreen, zoomFactor);
+        zoomFromWheel(zoomScreen, zoomFactor);
         zoomFactor = 1;
         zooming = false;
       }
@@ -113,7 +123,7 @@ export function Board({ boardId }: { boardId: string }) {
         panX = 0;
         panY = 0;
         panning = false;
-        redraw();
+        repaint();
       }
     };
 
@@ -172,11 +182,11 @@ export function Board({ boardId }: { boardId: string }) {
       if (!meta) return;
       if (key === "z") {
         event.preventDefault();
-        if (event.shiftKey) redo();
-        else undo();
+        if (event.shiftKey) redoFromKey();
+        else undoFromKey();
       } else if (key === "y") {
         event.preventDefault();
-        redo();
+        redoFromKey();
       }
     };
 
@@ -204,127 +214,139 @@ export function Board({ boardId }: { boardId: string }) {
     placeTextInput();
   }, [textEditor]);
 
-  useEffect(() => {
-    identityRef.current = clientIdentity();
-    joinedRef.current = false;
-    const socket = new WebSocket(SOCKET_URL);
-    socketRef.current = socket;
-    setConnection("connecting");
+  const receive = useEffectEvent((message: ServerMessage, socket: WebSocket) => {
+    if (message.type === "welcome") {
+      strokesRef.current = message.strokes;
+      replica.current = new BoardReplica(message.strokes, message.version);
+      undoRef.current = [];
+      redoRef.current = [];
+      previewsRef.current = new Map();
+      peersRef.current = new Map(message.peers.map((peer) => [peer.id, peer]));
+      joinedRef.current = true;
+      setConnection("live");
+      setRole(message.owner ? "owner" : "guest");
+      setCollab(message.collab);
+      setError("");
+      syncHistory();
+      redraw();
+      return;
+    }
 
-    socket.onopen = () => {
-      const identity = identityRef.current;
-      send({
-        type: "join",
-        boardId,
-        clientId: identity.id,
-        name: identity.name,
-        color: identity.color,
-      });
-    };
-    socket.onclose = () => {
-      joinedRef.current = false;
+    if (message.type === "collab") {
+      setCollab(message.enabled);
+      return;
+    }
+
+    if (message.type === "error") {
+      setError(message.message);
       setConnection("offline");
-    };
-    socket.onerror = () => setConnection("offline");
-    socket.onmessage = (event) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(String(event.data));
-      } catch {
+      return;
+    }
+
+    const update = message;
+    if (update.type === "ack" || update.type === "stroke" || update.type === "delete" || update.type === "clear") {
+      const visible = replica.current?.receive(update);
+      if (!visible) {
+        setError("Out of sync. Reload to get the saved board.");
+        socket.close();
         return;
       }
-
-      const message = serverMessageSchema.safeParse(parsed);
-      if (!message.success) return;
-
-      if (message.data.type === "welcome") {
-        strokesRef.current = message.data.strokes;
-        undoRef.current = message.data.strokes.map((stroke, index) => ({ type: "add", stroke, index }));
-        redoRef.current = [];
-        previewsRef.current = new Map();
-        peersRef.current = new Map(message.data.peers.map((peer) => [peer.id, peer]));
-        joinedRef.current = true;
-        setConnection("live");
-        setRole(message.data.owner ? "owner" : "guest");
-        setCollab(message.data.collab);
-        setError("");
-        syncHistory();
-        redraw();
-        return;
-      }
-
-      if (message.data.type === "collab") {
-        setCollab(message.data.enabled);
-        return;
-      }
-
-      if (message.data.type === "error") {
-        setError(message.data.message);
-        setConnection("offline");
-        return;
-      }
-
-      if (message.data.type === "ack") return;
-      if (message.data.type === "stroke") {
-        applyRemoteStroke(message.data.stroke);
-        return;
-      }
-
-      if (message.data.type === "delete") {
-        removeStroke(message.data.strokeId);
-        syncHistory();
-        redraw();
-        return;
-      }
-
-      if (message.data.type === "clear") {
-        strokesRef.current = [];
+      strokesRef.current = visible;
+      // Remote edits invalidate stale inverses. They never enter local undo history.
+      if (update.type === "clear") {
         undoRef.current = [];
         redoRef.current = [];
         cancelDraft();
         eraseRef.current = null;
-        previewsRef.current = new Map();
-        syncHistory();
-        redraw();
-        return;
+        previewsRef.current.clear();
       }
-
-      if (message.data.type === "cursor") {
-        peersRef.current.set(message.data.clientId, {
-          id: message.data.clientId,
-          name: message.data.name,
-          color: message.data.color,
-          x: message.data.x,
-          y: message.data.y,
-        });
-        redraw();
-        return;
-      }
-
-      if (message.data.type === "preview-append") {
-        const { clientId, strokeId, offset, points } = message.data;
-        const preview = previewsRef.current.get(clientId);
-        if (preview?.kind === "pencil" && preview.id === strokeId && preview.points.length === offset) {
-          preview.points.push(...points);
-          redraw();
+      if (update.type !== "ack") {
+        const id = update.type === "stroke" ? update.stroke.id : update.type === "delete" ? update.strokeId : null;
+        if (id !== null) {
+          forgetStroke(id);
+          for (const [clientId, preview] of previewsRef.current) {
+            if (preview.id === id) previewsRef.current.delete(clientId);
+          }
         }
-        return;
+        if (dragRef.current && (id === null || dragRef.current.snapshot.id === id)) {
+          dragRef.current = null;
+          dragPreviewRef.current = null;
+          publishPreview(null);
+        }
+        if (textPlaceRef.current && (id === null || textIdRef.current === id)) {
+          textPlaceRef.current = null;
+          setTextEditor(null);
+        }
       }
-
-      if (message.data.type === "preview") {
-        if (message.data.stroke) previewsRef.current.set(message.data.clientId, message.data.stroke);
-        else previewsRef.current.delete(message.data.clientId);
-        redraw();
-        return;
-      }
-
-      peersRef.current.delete(message.data.clientId);
-      previewsRef.current.delete(message.data.clientId);
+      syncHistory();
       redraw();
-    };
+      return;
+    }
+
+    if (update.type === "cursor") {
+      peersRef.current.set(update.clientId, {
+        id: update.clientId,
+        name: update.name,
+        color: update.color,
+        x: update.x,
+        y: update.y,
+      });
+      redraw();
+      return;
+    }
+
+    if (update.type === "preview-append") {
+      const { clientId, strokeId, offset, points } = update;
+      const preview = previewsRef.current.get(clientId);
+      if (preview?.kind === "pencil" && preview.id === strokeId && preview.points.length === offset) {
+        preview.points.push(...points);
+        redraw();
+      }
+      return;
+    }
+
+    if (update.type === "preview") {
+      if (update.stroke) previewsRef.current.set(update.clientId, update.stroke);
+      else previewsRef.current.delete(update.clientId);
+      redraw();
+      return;
+    }
+
+    peersRef.current.delete(update.clientId);
+    previewsRef.current.delete(update.clientId);
+    redraw();
+  });
+
+  const disconnect = useEffectEvent((retryable: boolean) => {
+    joinedRef.current = false;
+    socketRef.current = null;
+    peersRef.current.clear();
+    previewsRef.current.clear();
+    redraw();
+    const unsaved = replica.current?.hasPending || draftRef.current || dragRef.current ||
+      eraseRef.current || textPlaceRef.current;
+    if (retryable && unsaved) {
+      setError("Connection lost with unconfirmed changes. Reloading may discard them.");
+    }
+    // Never overwrite unsaved local work with an automatic snapshot refresh.
+    const retry = retryable && !unsaved;
+    setConnection(retry ? "reconnecting" : "offline");
+    return retry;
+  });
+
+  useEffect(() => {
+    const identity = clientIdentity();
+    joinedRef.current = false;
+    const stop = connectToRoom(SOCKET_URL, {
+      type: "join", boardId, clientId: identity.id, name: identity.name, color: identity.color,
+    }, {
+      open: socket => { socketRef.current = socket; },
+      receive: (message, socket) => receive(message, socket),
+      disconnect: retryable => disconnect(retryable),
+    });
 
     return () => {
-      socket.close();
+      stop();
       pencilRef.current?.cancel();
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
@@ -345,6 +367,10 @@ export function Board({ boardId }: { boardId: string }) {
           if (action.stroke.id !== strokeId) next.push(action);
           continue;
         }
+        if (action.type === "change") {
+          if (action.before.id !== strokeId) next.push(action);
+          continue;
+        }
         const strokes = action.strokes.filter((item) => item.stroke.id !== strokeId);
         if (strokes.length > 0) next.push({ type: "erase", strokes });
       }
@@ -354,16 +380,10 @@ export function Board({ boardId }: { boardId: string }) {
     redoRef.current = clean(redoRef.current);
   }
 
-  function patchHistoryStroke(stroke: Stroke) {
-    const patch = (action: HistoryAction): HistoryAction => {
-      if (action.type === "add") return action.stroke.id === stroke.id ? { ...action, stroke } : action;
-      return {
-        type: "erase",
-        strokes: action.strokes.map((item) => (item.stroke.id === stroke.id ? { ...item, stroke } : item)),
-      };
-    };
-    undoRef.current = undoRef.current.map(patch);
-    redoRef.current = redoRef.current.map(patch);
+  function rememberChange(before: Stroke, after: Stroke) {
+    undoRef.current.push({ type: "change", before, after });
+    redoRef.current = [];
+    syncHistory();
   }
 
   function rememberAdd(stroke: Stroke) {
@@ -382,31 +402,11 @@ export function Board({ boardId }: { boardId: string }) {
   function send(message: ClientMessage) {
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (message.type === "stroke" || message.type === "clear" || message.type === "delete") {
+      if (!joinedRef.current || !replica.current) return;
+      message = replica.current.submit(message);
+    }
     socket.send(JSON.stringify(message));
-  }
-
-  function applyRemoteStroke(stroke: Stroke) {
-    const index = strokesRef.current.findIndex((item) => item.id === stroke.id);
-    if (index === -1) {
-      forgetStroke(stroke.id);
-      strokesRef.current = [...strokesRef.current, stroke];
-      undoRef.current = [...undoRef.current, { type: "add", stroke, index: strokesRef.current.length - 1 }];
-    } else {
-      const next = strokesRef.current.slice();
-      next[index] = stroke;
-      strokesRef.current = next;
-      patchHistoryStroke(stroke);
-    }
-    for (const [clientId, preview] of previewsRef.current) {
-      if (preview.id === stroke.id) previewsRef.current.delete(clientId);
-    }
-    syncHistory();
-    redraw();
-  }
-
-  function removeStroke(strokeId: string) {
-    strokesRef.current = strokesRef.current.filter((stroke) => stroke.id !== strokeId);
-    forgetStroke(strokeId);
   }
 
   function redraw() {
@@ -510,8 +510,8 @@ export function Board({ boardId }: { boardId: string }) {
     send({ type: "preview", boardId, stroke });
   }
 
-  function publishStroke(stroke: Stroke) {
-    send({ type: "stroke", boardId, stroke });
+  function publishStroke(stroke: Stroke, index?: number) {
+    send({ type: "stroke", boardId, stroke, index });
   }
 
   function onPointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
@@ -687,8 +687,10 @@ export function Board({ boardId }: { boardId: string }) {
       dragRef.current = null;
       dragPreviewRef.current = null;
       publishPreview(null);
-      patchHistoryStroke(moved);
-      publishStroke(moved);
+      if (index !== -1 && moved !== drag.snapshot) {
+        rememberChange(drag.snapshot, moved);
+        publishStroke(moved);
+      }
       redraw();
       return;
     }
@@ -776,9 +778,9 @@ export function Board({ boardId }: { boardId: string }) {
       rememberAdd(stroke);
     } else {
       const next = strokesRef.current.slice();
+      rememberChange(next[index], stroke);
       next[index] = stroke;
       strokesRef.current = next;
-      patchHistoryStroke(stroke);
     }
     syncHistory();
     publishStroke(stroke);
@@ -837,7 +839,7 @@ export function Board({ boardId }: { boardId: string }) {
 
   function undo() {
     const action = undoRef.current.at(-1);
-    if (!action) return;
+    if (!action || !joinedRef.current) return;
     cancelDraft();
     undoRef.current = undoRef.current.slice(0, -1);
     if (action.type === "add") {
@@ -845,10 +847,15 @@ export function Board({ boardId }: { boardId: string }) {
       strokesRef.current = strokesRef.current.filter((stroke) => stroke.id !== action.stroke.id);
       redoRef.current = [...redoRef.current, { ...action, stroke: current }];
       send({ type: "delete", boardId, strokeId: action.stroke.id });
+    } else if (action.type === "change") {
+      const edit = { type: "stroke", boardId, stroke: action.before } as const;
+      strokesRef.current = applyEdit(strokesRef.current, edit);
+      send(edit);
+      redoRef.current.push(action);
     } else {
       for (const placed of [...action.strokes].reverse()) {
         insertStroke(placed);
-        publishStroke(placed.stroke);
+        publishStroke(placed.stroke, placed.index);
       }
       redoRef.current = [...redoRef.current, action];
     }
@@ -858,12 +865,16 @@ export function Board({ boardId }: { boardId: string }) {
 
   function redo() {
     const action = redoRef.current.at(-1);
-    if (!action) return;
+    if (!action || !joinedRef.current) return;
     cancelDraft();
     redoRef.current = redoRef.current.slice(0, -1);
     if (action.type === "add") {
       insertStroke(action);
-      publishStroke(action.stroke);
+      publishStroke(action.stroke, action.index);
+    } else if (action.type === "change") {
+      const edit = { type: "stroke", boardId, stroke: action.after } as const;
+      strokesRef.current = applyEdit(strokesRef.current, edit);
+      send(edit);
     } else {
       for (const placed of action.strokes) {
         strokesRef.current = strokesRef.current.filter((stroke) => stroke.id !== placed.stroke.id);
@@ -876,6 +887,7 @@ export function Board({ boardId }: { boardId: string }) {
   }
 
   function clear() {
+    if (!joinedRef.current) return;
     strokesRef.current = [];
     undoRef.current = [];
     redoRef.current = [];
@@ -941,7 +953,7 @@ export function Board({ boardId }: { boardId: string }) {
         <span
           className={`mr-2 inline-block h-2 w-2 rounded-full ${connection === "live" && collab ? "bg-emerald-400" : "bg-zinc-500"}`}
         />
-        {connection === "connecting" ? "Connecting" : connection === "offline" ? "Offline" : collab ? "Live" : "Private"}
+        {connection === "connecting" ? "Connecting" : connection === "reconnecting" ? "Reconnecting" : connection === "offline" ? "Offline" : collab ? "Live" : "Private"}
       </p>
       {error ? (
         <p className="absolute top-14 right-3 z-30 rounded-lg bg-rose-950 px-3 py-2 text-sm text-rose-100">{error}</p>
