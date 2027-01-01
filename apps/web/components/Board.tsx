@@ -264,6 +264,7 @@ export function Board({ boardId }: { boardId: string }) {
         return;
       }
 
+      if (message.data.type === "ack") return;
       if (message.data.type === "stroke") {
         applyRemoteStroke(message.data.stroke);
         return;

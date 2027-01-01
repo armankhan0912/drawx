@@ -13,15 +13,16 @@ try {
   console.log({ node: process.version, cpu: os.cpus()[0].model, os: os.platform(),
     database: "PGlite in memory", transport: "loopback ws", workload: "one writer, N-1 receivers" });
   const writes: number[] = [];
-  const write = app.store.writeStrokes;
-  app.store.writeStrokes = async (id, strokes) => {
+  const commit = app.store.commit;
+  app.store.commit = async (id, expectedVersion, edit) => {
     const start = performance.now();
-    await write(id, strokes);
+    const version = await commit(id, expectedVersion, edit);
     writes.push(performance.now() - start);
+    return version;
   };
   for (const size of [100, 1000, 10000]) {
     const boardId = await app.create();
-    await write(boardId, Array.from({ length: size }, (_, i) => pencil(String(i), i)));
+    await app.store.writeStrokes(boardId, Array.from({ length: size }, (_, i) => pencil(String(i), i)));
     const owner = await app.connect(boardId, "owner");
     await owner.next("welcome");
     owner.send({ type: "collab", boardId, enabled: true });
@@ -32,15 +33,24 @@ try {
     const joinMs = performance.now() - start;
     const latency: number[] = [];
     writes.length = 0;
-    for (let i = 1; i <= 20; i++) {
+    for (let i = 1; i <= 120; i++) {
+      const operationId = crypto.randomUUID();
       const t = performance.now();
-      owner.send({ type: "stroke", boardId, stroke: pencil("0", i) });
-      const result = await observer.next("stroke");
+      owner.send({ type: "stroke", boardId, operationId, stroke: pencil("0", i) });
+      const [result, ack] = await Promise.all([observer.next("stroke"), owner.next("ack")]);
       latency.push(performance.now() - t);
+      assert.equal(ack.operationId, operationId);
+      assert.equal(ack.version, i);
+      assert.equal(result.version, i);
       assert.deepEqual(result.stroke, pencil("0", i));
     }
-    console.log(JSON.stringify({ size, joinMs: +joinMs.toFixed(2), writeMs: summarize(writes),
-      commitToPeerMs: summarize(latency) }));
+    const restored = await app.store.readBoard(boardId);
+    assert.equal(restored?.version, 120);
+    assert.equal(restored.snapshotVersion, 100);
+    assert.deepEqual(restored.strokes[0], pencil("0", 120));
+    console.log(JSON.stringify({ size, joinMs: +joinMs.toFixed(2),
+      first20WriteMs: summarize(writes.slice(0, 20)), writeMs: summarize(writes),
+      snapshotWriteMs: +writes[restored.snapshotVersion - 1].toFixed(2), sendToAckAndPeerMs: summarize(latency) }));
     owner.socket.close();
     observer.socket.close();
   }
@@ -55,10 +65,12 @@ try {
     const start = performance.now();
     for (let i = 0; i < 50; i++) {
       const sent = performance.now();
-      owner.send({ type: "stroke", boardId, stroke: pencil(String(i)) });
-      const replies = await Promise.all(peers.map(peer => peer.next("stroke")));
+      const operationId = crypto.randomUUID();
+      owner.send({ type: "stroke", boardId, operationId, stroke: pencil(String(i)) });
+      const [ack, replies] = await Promise.all([owner.next("ack"), Promise.all(peers.map(peer => peer.next("stroke")))]);
       latency.push(performance.now() - sent);
-      assert.ok(replies.every(r => r.stroke.id === String(i)));
+      assert.equal(ack.operationId, operationId);
+      assert.ok(replies.every(r => r.stroke.id === String(i) && r.version === i + 1));
     }
     const elapsed = performance.now() - start;
     assert.equal((await app.store.readBoard(boardId))?.strokes.length, 50);

@@ -74,18 +74,22 @@ export const joinMessageSchema = z.object({
 
 export const strokeMessageSchema = z.object({
   type: z.literal("stroke"),
+  operationId: z.string().uuid().optional(),
   boardId: z.string().uuid(),
   stroke: strokeSchema,
+  index: z.number().int().nonnegative().optional(),
 });
 
 export const deleteMessageSchema = z.object({
   type: z.literal("delete"),
+  operationId: z.string().uuid().optional(),
   boardId: z.string().uuid(),
   strokeId: idSchema,
 });
 
 export const clearMessageSchema = z.object({
   type: z.literal("clear"),
+  operationId: z.string().uuid().optional(),
   boardId: z.string().uuid(),
 });
 
@@ -129,8 +133,11 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   collabMessageSchema,
 ]);
 
+const version = z.number().int().nonnegative();
+
 export const welcomeMessageSchema = z.object({
   type: z.literal("welcome"),
+  version,
   strokes: z.array(strokeSchema),
   peers: z.array(peerSchema),
   owner: z.boolean(),
@@ -164,9 +171,10 @@ export const errorMessageSchema = z.object({
 
 export const serverMessageSchema = z.discriminatedUnion("type", [
   welcomeMessageSchema,
-  strokeMessageSchema,
-  deleteMessageSchema,
-  clearMessageSchema,
+  z.object({ type: z.literal("ack"), operationId: z.string().uuid(), version }),
+  strokeMessageSchema.extend({ version }),
+  deleteMessageSchema.extend({ version }),
+  clearMessageSchema.extend({ version }),
   serverCursorMessageSchema,
   serverPreviewMessageSchema,
   previewAppendSchema.extend({ clientId: idSchema }),
@@ -179,3 +187,17 @@ export type Stroke = z.infer<typeof strokeSchema>;
 export type Peer = z.infer<typeof peerSchema>;
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
 export type ServerMessage = z.infer<typeof serverMessageSchema>;
+
+export type BoardEdit = Extract<ClientMessage, { type: "stroke" | "delete" | "clear" }>;
+
+// Shared by optimistic reconciliation, the room's committed state and snapshot replay.
+export function applyEdit(strokes: Stroke[], edit: BoardEdit): Stroke[] {
+  if (edit.type === "clear") return [];
+  if (edit.type === "delete") return strokes.filter(stroke => stroke.id !== edit.strokeId);
+  const next = strokes.slice();
+  const existing = next.findIndex(stroke => stroke.id === edit.stroke.id);
+  if (existing !== -1) next[existing] = edit.stroke;
+  else if (edit.index !== undefined) next.splice(edit.index, 0, edit.stroke);
+  else next.push(edit.stroke);
+  return next;
+}
