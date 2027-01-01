@@ -201,7 +201,7 @@ export function createDrawxServer(store: BoardStore) {
         for (const current of next.members.values()) {
           if (current.clientId === data.clientId) {
             next.members.delete(current.socket);
-            current.socket.close();
+            current.socket.close(4001, "Session replaced");
           }
         }
 

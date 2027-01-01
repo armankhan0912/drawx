@@ -113,6 +113,12 @@ test("two browsers draw, move, erase, undo, redo, reload and end collaboration",
   await guest.getByText("Live", { exact: true }).waitFor();
   await pixel(guest, 800, 550, true);
   assert.equal(await guest.getByRole("button", { name: "Undo", exact: true }).isDisabled(), true);
+  app.dropConnections();
+  await Promise.all([owner, guest].map(page => page.getByText("Reconnecting", { exact: true }).waitFor()));
+  await Promise.all([owner, guest].map(page => page.getByText("Live", { exact: true }).waitFor()));
+  await pixel(guest, 800, 550, true);
+  await line(guest, "Rectangle", 200, 730);
+  await pixel(owner, 240, 730, true);
   await owner.getByText("Stop session").click();
   await guest.getByText("This board is private.").waitFor();
   assert.deepEqual(errors, []);
