@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage } from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import {
+  applyEdit,
   clientMessageSchema,
   type Peer,
   type ServerMessage,
@@ -22,6 +23,7 @@ type Room = {
   id: string;
   ownerId: string | null;
   collab: boolean;
+  version: number;
   strokes: Stroke[];
   members: Map<WebSocket, Member>;
   tail: Promise<void>;
@@ -39,8 +41,11 @@ export function createDrawxServer(store: BoardStore) {
   }
 
   function broadcast(room: Room, except: WebSocket | null, message: ServerMessage) {
-    for (const member of room.members.values()) {
-      if (member.socket !== except) send(member.socket, message);
+    let encoded: string | undefined;
+    for (const { socket } of room.members.values()) {
+      if (socket === except || socket.readyState !== WebSocket.OPEN) continue;
+      encoded ??= JSON.stringify(message);
+      socket.send(encoded);
     }
   }
 
@@ -56,16 +61,20 @@ export function createDrawxServer(store: BoardStore) {
       }));
   }
 
-  function upsertStroke(room: Room, stroke: Stroke) {
-    const index = room.strokes.findIndex((item) => item.id === stroke.id);
-    if (index === -1) room.strokes.push(stroke);
-    else room.strokes[index] = stroke;
-  }
-
   function enqueue(room: Room, task: () => Promise<void>) {
     const run = room.tail.then(task, task);
     room.tail = run;
     return run;
+  }
+
+  function releaseWhenIdle(room: Room) {
+    if (room.members.size) return;
+    // Keep pending commits visible to reconnecting clients until the write queue drains.
+    const tail = room.tail;
+    const release = () => {
+      if (!room.members.size && room.tail === tail && rooms.get(room.id) === room) rooms.delete(room.id);
+    };
+    void tail.then(release, release);
   }
 
   async function loadRoom(boardId: string) {
@@ -84,6 +93,7 @@ export function createDrawxServer(store: BoardStore) {
         id: boardId,
         ownerId: row.ownerId,
         collab: row.collab,
+        version: row.version,
         strokes: row.strokes,
         members: new Map(),
         tail: Promise.resolve(),
@@ -119,7 +129,13 @@ export function createDrawxServer(store: BoardStore) {
         return;
       }
       const id = crypto.randomUUID();
-      await insertBoard(id, ownerId);
+      try {
+        await insertBoard(id, ownerId);
+      } catch {
+        response.writeHead(503);
+        response.end("Board storage unavailable");
+        return;
+      }
       response.writeHead(201, { "content-type": "application/json" });
       response.end(JSON.stringify({ id }));
       return;
@@ -134,8 +150,17 @@ export function createDrawxServer(store: BoardStore) {
   sockets.on("connection", (socket) => {
     let room: Room | null = null;
     let member: Member | null = null;
+    let joining = false;
 
-    socket.on("message", async (raw) => {
+    socket.on("error", () => socket.terminate());
+    socket.on("message", raw => {
+      handleMessage(raw).catch(() => {
+        send(socket, { type: "error", message: "Could not synchronize. Reload to get the saved board." });
+        socket.close(1011);
+      });
+    });
+
+    async function handleMessage(raw: import("ws").RawData) {
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw.toString());
@@ -148,6 +173,8 @@ export function createDrawxServer(store: BoardStore) {
       const data = message.data;
 
       if (data.type === "join") {
+        if (room || joining) return;
+        joining = true;
         const next = await loadRoom(data.boardId);
         if (!next) {
           send(socket, { type: "error", message: "This board does not exist." });
@@ -159,12 +186,13 @@ export function createDrawxServer(store: BoardStore) {
           const clientId = data.clientId;
           await enqueue(next, async () => {
             if (next.ownerId) return;
-            next.ownerId = clientId;
             await setOwner(next.id, clientId);
+            next.ownerId = clientId;
           });
         }
 
-        if (next.ownerId !== data.clientId && !next.collab) {
+        if (socket.readyState !== WebSocket.OPEN || (next.ownerId !== data.clientId && !next.collab)) {
+          releaseWhenIdle(next);
           send(socket, { type: "error", message: "This board is private." });
           socket.close();
           return;
@@ -173,7 +201,7 @@ export function createDrawxServer(store: BoardStore) {
         for (const current of next.members.values()) {
           if (current.clientId === data.clientId) {
             next.members.delete(current.socket);
-            current.socket.close();
+            current.socket.close(4001, "Session replaced");
           }
         }
 
@@ -189,6 +217,7 @@ export function createDrawxServer(store: BoardStore) {
         room.members.set(socket, member);
         send(socket, {
           type: "welcome",
+          version: room.version,
           strokes: room.strokes,
           peers: peersOf(room, socket),
           owner: room.ownerId === member.clientId,
@@ -204,44 +233,34 @@ export function createDrawxServer(store: BoardStore) {
       }
 
       if (!room || !member || data.boardId !== room.id) return;
+      if (room.members.get(socket) !== member) return;
       const active = room;
       const actor = member;
 
-      if (data.type === "stroke") {
+      if (data.type === "stroke" || data.type === "delete" || data.type === "clear") {
         await enqueue(active, async () => {
-          upsertStroke(active, data.stroke);
-          if (actor.pencil?.id === data.stroke.id) actor.pencil = undefined;
-          await store.writeStrokes(active.id, active.strokes);
-          broadcast(active, socket, data);
-        });
-        return;
-      }
-
-      if (data.type === "delete") {
-        await enqueue(active, async () => {
-          active.strokes = active.strokes.filter((stroke) => stroke.id !== data.strokeId);
-          await store.writeStrokes(active.id, active.strokes);
-          broadcast(active, socket, data);
-        });
-        return;
-      }
-
-      if (data.type === "clear") {
-        await enqueue(active, async () => {
-          active.strokes = [];
-          for (const peer of active.members.values()) peer.pencil = undefined;
-          await store.writeStrokes(active.id, active.strokes);
-          broadcast(active, socket, data);
+          if (actor.clientId !== active.ownerId && !active.collab) return;
+          const version = await store.commit(active.id, active.version, data);
+          active.strokes = applyEdit(active.strokes, data);
+          active.version = version;
+          for (const peer of active.members.values()) {
+            if (data.type === "clear" || peer.pencil?.id === (data.type === "delete" ? data.strokeId : data.stroke.id)) {
+              peer.pencil = undefined;
+            }
+          }
+          broadcast(active, socket, { ...data, version });
+          if (data.operationId) send(socket, { type: "ack", operationId: data.operationId, version });
         });
         return;
       }
 
       if (data.type === "collab") {
-        if (actor.clientId !== active.ownerId || active.collab === data.enabled) return;
+        if (actor.clientId !== active.ownerId) return;
         const enabled = data.enabled;
         await enqueue(active, async () => {
-          active.collab = enabled;
+          if (active.collab === enabled) return;
           await setCollab(active.id, enabled);
+          active.collab = enabled;
           const members = [...active.members.values()];
           for (const current of members) {
             if (enabled || current.clientId === active.ownerId) {
@@ -288,14 +307,14 @@ export function createDrawxServer(store: BoardStore) {
         clientId: actor.clientId,
         stroke: data.stroke,
       });
-    });
+    }
 
     socket.on("close", () => {
       if (!room || !member) return;
       if (room.members.get(socket) !== member) return;
       room.members.delete(socket);
       broadcast(room, null, { type: "cursor-left", clientId: member.clientId });
-      if (room.members.size === 0 && rooms.get(room.id) === room) rooms.delete(room.id);
+      releaseWhenIdle(room);
     });
   });
 
