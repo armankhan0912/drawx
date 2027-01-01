@@ -101,6 +101,7 @@ test("two browsers draw, move, erase, undo, redo, reload and end collaboration",
   assert.ok(last.kind === "pencil" && last.points.length === 1000);
   console.log("1000 synthetic points through persistence (ms)", Math.round(performance.now() - start));
   await pixel(guest, 800, 550, true);
+  assert.ok(previewBytes > 18000 && previewBytes < 50000, "bounded preview bytes for 1000 points");
   console.log({ previewBytes, browser: browser.version() });
   await guest.reload();
   await guest.getByText("Live", { exact: true }).waitFor();

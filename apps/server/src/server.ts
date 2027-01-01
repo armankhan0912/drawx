@@ -13,6 +13,7 @@ type Member = {
   clientId: string;
   name: string;
   color: string;
+  pencil?: Extract<Stroke, { kind: "pencil" }>;
   x: number;
   y: number;
 };
@@ -193,6 +194,12 @@ export function createDrawxServer(store: BoardStore) {
           owner: room.ownerId === member.clientId,
           collab: room.collab,
         });
+        // Late joiners need the prefix before subsequent offsets can be applied.
+        for (const peer of room.members.values()) {
+          if (peer.pencil) send(socket, {
+            type: "preview", boardId: room.id, clientId: peer.clientId, stroke: peer.pencil,
+          });
+        }
         return;
       }
 
@@ -203,6 +210,7 @@ export function createDrawxServer(store: BoardStore) {
       if (data.type === "stroke") {
         await enqueue(active, async () => {
           upsertStroke(active, data.stroke);
+          if (actor.pencil?.id === data.stroke.id) actor.pencil = undefined;
           await store.writeStrokes(active.id, active.strokes);
           broadcast(active, socket, data);
         });
@@ -221,6 +229,7 @@ export function createDrawxServer(store: BoardStore) {
       if (data.type === "clear") {
         await enqueue(active, async () => {
           active.strokes = [];
+          for (const peer of active.members.values()) peer.pencil = undefined;
           await store.writeStrokes(active.id, active.strokes);
           broadcast(active, socket, data);
         });
@@ -261,6 +270,18 @@ export function createDrawxServer(store: BoardStore) {
         return;
       }
 
+      if (data.type === "preview-append") {
+        const draft = actor.pencil;
+        if (!draft || draft.id !== data.strokeId || draft.points.length !== data.offset) return;
+        // Bound the transient copy even if a sender never finishes the gesture.
+        if (data.offset + data.points.length > 100_000) return;
+        draft.points.push(...data.points);
+        broadcast(active, socket, { ...data, clientId: actor.clientId });
+        return;
+      }
+
+      actor.pencil = data.stroke?.kind === "pencil" && data.stroke.points.length <= 100_000
+        ? data.stroke : undefined;
       broadcast(active, socket, {
         type: "preview",
         boardId: active.id,

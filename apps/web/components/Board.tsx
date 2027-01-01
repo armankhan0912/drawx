@@ -8,6 +8,7 @@ import {
 } from "@drawx/protocol";
 import { clamp, coversText, hitTest, measureTextWidth, moveStroke, pointInsideText, textAt } from "../canvas/geometry";
 import { drawSharpText, drawStroke, visibleInViewport } from "../canvas/renderer";
+import { pencilPreview } from "../collaboration/pencil-preview";
 import { useEffect, useRef, useState } from "react";
 
 type Point = { x: number; y: number };
@@ -29,6 +30,7 @@ export function Board({ boardId }: { boardId: string }) {
   const strokesRef = useRef<Stroke[]>([]);
   const undoRef = useRef<HistoryAction[]>([]);
   const redoRef = useRef<HistoryAction[]>([]);
+  const pencilRef = useRef<ReturnType<typeof pencilPreview> | null>(null);
   const frameRef = useRef<number | null>(null);
   const draftRef = useRef<Stroke | null>(null);
   const eraseRef = useRef<{ pointerId: number; removed: PlacedStroke[] } | null>(null);
@@ -278,7 +280,7 @@ export function Board({ boardId }: { boardId: string }) {
         strokesRef.current = [];
         undoRef.current = [];
         redoRef.current = [];
-        draftRef.current = null;
+        cancelDraft();
         eraseRef.current = null;
         previewsRef.current = new Map();
         syncHistory();
@@ -298,6 +300,16 @@ export function Board({ boardId }: { boardId: string }) {
         return;
       }
 
+      if (message.data.type === "preview-append") {
+        const { clientId, strokeId, offset, points } = message.data;
+        const preview = previewsRef.current.get(clientId);
+        if (preview?.kind === "pencil" && preview.id === strokeId && preview.points.length === offset) {
+          preview.points.push(...points);
+          redraw();
+        }
+        return;
+      }
+
       if (message.data.type === "preview") {
         if (message.data.stroke) previewsRef.current.set(message.data.clientId, message.data.stroke);
         else previewsRef.current.delete(message.data.clientId);
@@ -312,6 +324,7 @@ export function Board({ boardId }: { boardId: string }) {
 
     return () => {
       socket.close();
+      pencilRef.current?.cancel();
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
       socketRef.current = null;
@@ -485,6 +498,13 @@ export function Board({ boardId }: { boardId: string }) {
     send({ type: "cursor", boardId, x: point.x, y: point.y });
   }
 
+  function cancelDraft() {
+    pencilRef.current?.cancel();
+    pencilRef.current = null;
+    if (draftRef.current) publishPreview(null);
+    draftRef.current = null;
+  }
+
   function publishPreview(stroke: Stroke | null) {
     send({ type: "preview", boardId, stroke });
   }
@@ -568,7 +588,11 @@ export function Board({ boardId }: { boardId: string }) {
         strokeWidth: widthRef.current,
       };
     }
-    publishPreview(draftRef.current);
+    if (draftRef.current?.kind === "pencil") {
+      pencilRef.current = pencilPreview(boardId, draftRef.current, send);
+    } else {
+      publishPreview(draftRef.current);
+    }
     redraw();
   }
 
@@ -619,7 +643,8 @@ export function Board({ boardId }: { boardId: string }) {
       draft.width = point.x - draft.x;
       draft.height = point.y - draft.y;
     }
-    publishPreview(draft);
+    if (draft.kind === "pencil") pencilRef.current?.update();
+    else publishPreview(draft);
     redraw();
   }
 
@@ -669,6 +694,8 @@ export function Board({ boardId }: { boardId: string }) {
 
     const draft = draftRef.current;
     if (!draft) return;
+    pencilRef.current?.flush();
+    pencilRef.current = null;
     draftRef.current = null;
     strokesRef.current = [...strokesRef.current, draft];
     rememberAdd(draft);
@@ -810,7 +837,7 @@ export function Board({ boardId }: { boardId: string }) {
   function undo() {
     const action = undoRef.current.at(-1);
     if (!action) return;
-    draftRef.current = null;
+    cancelDraft();
     undoRef.current = undoRef.current.slice(0, -1);
     if (action.type === "add") {
       const current = strokesRef.current.find((stroke) => stroke.id === action.stroke.id) ?? action.stroke;
@@ -831,7 +858,7 @@ export function Board({ boardId }: { boardId: string }) {
   function redo() {
     const action = redoRef.current.at(-1);
     if (!action) return;
-    draftRef.current = null;
+    cancelDraft();
     redoRef.current = redoRef.current.slice(0, -1);
     if (action.type === "add") {
       insertStroke(action);
@@ -851,7 +878,7 @@ export function Board({ boardId }: { boardId: string }) {
     strokesRef.current = [];
     undoRef.current = [];
     redoRef.current = [];
-    draftRef.current = null;
+    cancelDraft();
     eraseRef.current = null;
     previewsRef.current = new Map();
     syncHistory();

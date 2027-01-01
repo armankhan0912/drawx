@@ -102,6 +102,16 @@ export const previewMessageSchema = z.object({
   stroke: strokeSchema.nullable(),
 });
 
+export const MAX_APPEND_POINTS = 32;
+
+export const previewAppendSchema = z.object({
+  type: z.literal("preview-append"),
+  boardId: z.string().uuid(),
+  strokeId: idSchema,
+  offset: z.number().int().positive(),
+  points: z.array(pointSchema).min(1).max(MAX_APPEND_POINTS),
+});
+
 export const collabMessageSchema = z.object({
   type: z.literal("collab"),
   boardId: z.string().uuid(),
@@ -115,6 +125,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   clearMessageSchema,
   cursorMessageSchema,
   previewMessageSchema,
+  previewAppendSchema,
   collabMessageSchema,
 ]);
 
@@ -158,6 +169,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   clearMessageSchema,
   serverCursorMessageSchema,
   serverPreviewMessageSchema,
+  previewAppendSchema.extend({ clientId: idSchema }),
   cursorLeftMessageSchema,
   collabStartedMessageSchema,
   errorMessageSchema,
