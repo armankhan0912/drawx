@@ -3,6 +3,10 @@
   "private": true,
   "packageManager": "pnpm@10.15.0",
   "scripts": {
-    "dev": "pnpm --filter web --filter server --parallel dev"
+    "dev": "pnpm --filter web --filter server --parallel dev",
+    "test": "pnpm --filter server test",
+    "test:e2e": "pnpm --filter server test:e2e",
+    "benchmark": "pnpm --filter server benchmark",
+    "typecheck": "pnpm --filter server exec tsc --noEmit && pnpm --filter web exec tsc --noEmit"
   }
 }

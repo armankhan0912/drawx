@@ -4,7 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "node --env-file=.env --import tsx --watch src/index.ts"
+    "dev": "node --env-file=.env --import tsx --watch src/index.ts",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:e2e": "node --import tsx --test test/browser.e2e.ts",
+    "benchmark": "node --import tsx test/benchmark.ts"
   },
   "dependencies": {
     "@drawx/protocol": "workspace:*",
@@ -13,8 +16,11 @@
     "ws": "^8.18.3"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^20",
     "@types/ws": "^8.18.1",
-    "tsx": "^4.20.5"
+    "playwright-core": "^1.66.1",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.3"
   }
 }
