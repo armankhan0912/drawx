@@ -2,12 +2,12 @@
 
 import {
   applyEdit,
-  serverMessageSchema,
   type ServerMessage,
   type ClientMessage,
   type Peer,
   type Stroke,
 } from "@drawx/protocol";
+import { connectToRoom } from "../collaboration/connection";
 import { BoardReplica } from "../collaboration/replica";
 import { clamp, coversText, hitTest, measureTextWidth, moveStroke, pointInsideText, textAt } from "../canvas/geometry";
 import { drawSharpText, drawStroke, visibleInViewport } from "../canvas/renderer";
@@ -65,7 +65,7 @@ export function Board({ boardId }: { boardId: string }) {
   const [zoomPercent, setZoomPercent] = useState(100);
   const [spaceDown, setSpaceDown] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
-  const [connection, setConnection] = useState<"connecting" | "live" | "offline">("connecting");
+  const [connection, setConnection] = useState<"connecting" | "reconnecting" | "live" | "offline">("connecting");
   const [role, setRole] = useState<"owner" | "guest" | null>(null);
   const [collab, setCollab] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -317,32 +317,36 @@ export function Board({ boardId }: { boardId: string }) {
     redraw();
   });
 
+  const disconnect = useEffectEvent((retryable: boolean) => {
+    joinedRef.current = false;
+    socketRef.current = null;
+    peersRef.current.clear();
+    previewsRef.current.clear();
+    redraw();
+    const unsaved = replica.current?.hasPending || draftRef.current || dragRef.current ||
+      eraseRef.current || textPlaceRef.current;
+    if (retryable && unsaved) {
+      setError("Connection lost with unconfirmed changes. Reloading may discard them.");
+    }
+    // Never overwrite unsaved local work with an automatic snapshot refresh.
+    const retry = retryable && !unsaved;
+    setConnection(retry ? "reconnecting" : "offline");
+    return retry;
+  });
+
   useEffect(() => {
     const identity = clientIdentity();
     joinedRef.current = false;
-    const socket = new WebSocket(SOCKET_URL);
-    socketRef.current = socket;
-    socket.onopen = () => {
-      send({ type: "join", boardId, clientId: identity.id, name: identity.name, color: identity.color });
-    };
-    socket.onclose = () => {
-      joinedRef.current = false;
-      setConnection("offline");
-    };
-    socket.onerror = () => setConnection("offline");
-    socket.onmessage = event => {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      const message = serverMessageSchema.safeParse(raw);
-      if (message.success) receive(message.data, socket);
-    };
+    const stop = connectToRoom(SOCKET_URL, {
+      type: "join", boardId, clientId: identity.id, name: identity.name, color: identity.color,
+    }, {
+      open: socket => { socketRef.current = socket; },
+      receive: (message, socket) => receive(message, socket),
+      disconnect: retryable => disconnect(retryable),
+    });
+
     return () => {
-      socket.onclose = socket.onerror = socket.onmessage = socket.onopen = null;
-      socket.close();
+      stop();
       pencilRef.current?.cancel();
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
@@ -949,7 +953,7 @@ export function Board({ boardId }: { boardId: string }) {
         <span
           className={`mr-2 inline-block h-2 w-2 rounded-full ${connection === "live" && collab ? "bg-emerald-400" : "bg-zinc-500"}`}
         />
-        {connection === "connecting" ? "Connecting" : connection === "offline" ? "Offline" : collab ? "Live" : "Private"}
+        {connection === "connecting" ? "Connecting" : connection === "reconnecting" ? "Reconnecting" : connection === "offline" ? "Offline" : collab ? "Live" : "Private"}
       </p>
       {error ? (
         <p className="absolute top-14 right-3 z-30 rounded-lg bg-rose-950 px-3 py-2 text-sm text-rose-100">{error}</p>
