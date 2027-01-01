@@ -6,6 +6,8 @@ import {
   type Peer,
   type Stroke,
 } from "@drawx/protocol";
+import { clamp, coversText, hitTest, measureTextWidth, moveStroke, pointInsideText, textAt } from "../canvas/geometry";
+import { drawSharpText, drawStroke, visibleInViewport } from "../canvas/renderer";
 import { useEffect, useRef, useState } from "react";
 
 type Point = { x: number; y: number };
@@ -27,6 +29,7 @@ export function Board({ boardId }: { boardId: string }) {
   const strokesRef = useRef<Stroke[]>([]);
   const undoRef = useRef<HistoryAction[]>([]);
   const redoRef = useRef<HistoryAction[]>([]);
+  const frameRef = useRef<number | null>(null);
   const draftRef = useRef<Stroke | null>(null);
   const eraseRef = useRef<{ pointerId: number; removed: PlacedStroke[] } | null>(null);
   const dragRef = useRef<{ snapshot: Stroke; origin: Point } | null>(null);
@@ -309,6 +312,8 @@ export function Board({ boardId }: { boardId: string }) {
 
     return () => {
       socket.close();
+      if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
       socketRef.current = null;
     };
   }, [boardId]);
@@ -391,6 +396,14 @@ export function Board({ boardId }: { boardId: string }) {
   }
 
   function redraw() {
+    if (frameRef.current !== null) return;
+    frameRef.current = requestAnimationFrame(() => {
+      frameRef.current = null;
+      paintScene();
+    });
+  }
+
+  function paintScene() {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -409,7 +422,9 @@ export function Board({ boardId }: { boardId: string }) {
       if (stroke.kind === "text") drawSharpText(ctx, stroke, camera, scale);
       else drawStroke(ctx, stroke);
     };
+    const isVisible = visibleInViewport(camera, canvas.clientWidth, canvas.clientHeight);
     for (const stroke of strokesRef.current) {
+      if (!isVisible(stroke)) continue;
       if (stroke.id === hiddenId || (textPlaceRef.current && stroke.id === textIdRef.current)) continue;
       paint(stroke);
     }
@@ -1067,210 +1082,10 @@ function clientIdentity() {
   return { id, name, color: COLORS[hash] ?? COLORS[0] };
 }
 
-function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
-  if (stroke.kind === "eraser") {
-    ctx.save();
-    ctx.globalCompositeOperation = "destination-out";
-    drawPencil(ctx, stroke.points, "#000000", stroke.width);
-    ctx.restore();
-    return;
-  }
-  if (stroke.kind === "pencil") {
-    drawPencil(ctx, stroke.points, stroke.color, stroke.width);
-    return;
-  }
-  if (stroke.kind === "text") return;
-
-  ctx.strokeStyle = stroke.color;
-  ctx.lineWidth = stroke.strokeWidth;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-
-  if (stroke.kind === "line" || stroke.kind === "arrow") {
-    const end = { x: stroke.x + stroke.width, y: stroke.y + stroke.height };
-    ctx.beginPath();
-    ctx.moveTo(stroke.x, stroke.y);
-    ctx.lineTo(end.x, end.y);
-    ctx.stroke();
-    if (stroke.kind === "arrow") {
-      const angle = Math.atan2(stroke.height, stroke.width);
-      const head = Math.max(14, stroke.strokeWidth * 4);
-      ctx.beginPath();
-      ctx.moveTo(end.x, end.y);
-      ctx.lineTo(end.x - head * Math.cos(angle - 0.45), end.y - head * Math.sin(angle - 0.45));
-      ctx.moveTo(end.x, end.y);
-      ctx.lineTo(end.x - head * Math.cos(angle + 0.45), end.y - head * Math.sin(angle + 0.45));
-      ctx.stroke();
-    }
-    return;
-  }
-
-  const x = Math.min(stroke.x, stroke.x + stroke.width);
-  const y = Math.min(stroke.y, stroke.y + stroke.height);
-  const width = Math.abs(stroke.width);
-  const height = Math.abs(stroke.height);
-  if (stroke.kind === "rect") {
-    ctx.strokeRect(x, y, width, height);
-    return;
-  }
-  if (stroke.kind === "diamond") {
-    ctx.beginPath();
-    ctx.moveTo(x + width / 2, y);
-    ctx.lineTo(x + width, y + height / 2);
-    ctx.lineTo(x + width / 2, y + height);
-    ctx.lineTo(x, y + height / 2);
-    ctx.closePath();
-    ctx.stroke();
-    return;
-  }
-  ctx.beginPath();
-  ctx.ellipse(x + width / 2, y + height / 2, Math.max(width / 2, 0.01), Math.max(height / 2, 0.01), 0, 0, Math.PI * 2);
-  ctx.stroke();
-}
-
-function drawSharpText(
-  ctx: CanvasRenderingContext2D,
-  stroke: Extract<Stroke, { kind: "text" }>,
-  camera: { x: number; y: number; zoom: number },
-  scale: number,
-) {
-  const transform = ctx.getTransform();
-  const size = Math.max(1, Math.round(stroke.fontSize * camera.zoom));
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  ctx.font = `${size}px sans-serif`;
-  ctx.fillStyle = stroke.color;
-  ctx.textBaseline = "top";
-  ctx.fillText(stroke.text, Math.round(stroke.x * camera.zoom + camera.x), Math.round(stroke.y * camera.zoom + camera.y));
-  ctx.setTransform(transform);
-}
-
-function drawPencil(
-  ctx: CanvasRenderingContext2D,
-  points: { x: number; y: number }[],
-  color: string,
-  width: number,
-) {
-  if (points.length === 0) return;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = width;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.beginPath();
-  ctx.moveTo(points[0].x, points[0].y);
-  if (points.length === 1) ctx.lineTo(points[0].x + 0.01, points[0].y);
-  else {
-    for (let index = 1; index < points.length; index += 1) {
-      ctx.lineTo(points[index].x, points[index].y);
-    }
-  }
-  ctx.stroke();
-}
-
-function moveStroke(stroke: Stroke, dx: number, dy: number): Stroke {
-  if (stroke.kind === "pencil" || stroke.kind === "eraser") {
-    return {
-      ...stroke,
-      points: stroke.points.map((point) => ({ x: point.x + dx, y: point.y + dy })),
-    };
-  }
-  return { ...stroke, x: stroke.x + dx, y: stroke.y + dy };
-}
-
-function hitTest(strokes: Stroke[], point: Point) {
-  for (let index = strokes.length - 1; index >= 0; index -= 1) {
-    const stroke = strokes[index];
-    if (stroke && hits(stroke, point)) return stroke;
-  }
-  return null;
-}
-
-function hits(stroke: Stroke, point: Point) {
-  if (stroke.kind === "pencil" || stroke.kind === "eraser") {
-    const limit = stroke.width / 2 + 6;
-    for (let index = 0; index < stroke.points.length; index += 1) {
-      const start = stroke.points[index];
-      const end = stroke.points[index + 1] ?? start;
-      if (start && end && distanceToSegment(point, start, end) <= limit) return true;
-    }
-    return false;
-  }
-  if (stroke.kind === "line" || stroke.kind === "arrow") {
-    return (
-      distanceToSegment(point, { x: stroke.x, y: stroke.y }, { x: stroke.x + stroke.width, y: stroke.y + stroke.height }) <=
-      stroke.strokeWidth / 2 + 6
-    );
-  }
-  if (stroke.kind === "text") {
-    const box = textBounds(stroke);
-    return point.x >= box.x - 6 && point.x <= box.x + box.width + 6 && point.y >= box.y - 6 && point.y <= box.y + box.height + 6;
-  }
-  const x = Math.min(stroke.x, stroke.x + stroke.width) - 6;
-  const y = Math.min(stroke.y, stroke.y + stroke.height) - 6;
-  const width = Math.abs(stroke.width) + 12;
-  const height = Math.abs(stroke.height) + 12;
-  return point.x >= x && point.x <= x + width && point.y >= y && point.y <= y + height;
-}
-
-function textBounds(stroke: { x: number; y: number; text: string; fontSize: number }) {
-  const width = measureTextWidth(stroke.text, stroke.fontSize);
-  return { x: stroke.x, y: stroke.y, width, height: stroke.fontSize };
-}
-
-let textMeasure: CanvasRenderingContext2D | null = null;
-
-function measureTextWidth(text: string, fontSize: number) {
-  if (!textMeasure) textMeasure = document.createElement("canvas").getContext("2d");
-  if (!textMeasure) return text.length * fontSize * 0.55;
-  textMeasure.font = `${fontSize}px sans-serif`;
-  return textMeasure.measureText(text).width;
-}
-
-function coversText(strokes: Stroke[], next: Extract<Stroke, { kind: "text" }>) {
-  const box = textBounds(next);
-  return strokes.some(
-    (stroke) => stroke.kind === "text" && stroke.id !== next.id && boxesOverlap(box, textBounds(stroke)),
-  );
-}
-
-function pointInsideText(strokes: Stroke[], point: Point) {
-  return textAt(strokes, point) !== null;
-}
-
-function textAt(strokes: Stroke[], point: Point) {
-  for (let index = strokes.length - 1; index >= 0; index -= 1) {
-    const stroke = strokes[index];
-    if (stroke?.kind === "text" && pointInBox(point, textBounds(stroke))) return stroke;
-  }
-  return null;
-}
-
-function boxesOverlap(
-  a: { x: number; y: number; width: number; height: number },
-  b: { x: number; y: number; width: number; height: number },
-) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
-}
-
-function pointInBox(point: Point, box: { x: number; y: number; width: number; height: number }) {
-  return point.x >= box.x && point.x <= box.x + box.width && point.y >= box.y && point.y <= box.y + box.height;
-}
-
-function distanceToSegment(point: Point, start: Point, end: Point) {
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
-  const length = dx * dx + dy * dy;
-  const t = length === 0 ? 0 : clamp(((point.x - start.x) * dx + (point.y - start.y) * dy) / length, 0, 1);
-  return Math.hypot(point.x - (start.x + t * dx), point.y - (start.y + t * dy));
-}
-
 function capturePointer(element: HTMLElement, pointerId: number) {
   try {
     element.setPointerCapture(pointerId);
   } catch {
     // The pointer can already be gone if the gesture ended before capture.
   }
-}
-
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
 }
