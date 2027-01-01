@@ -1,23 +1,23 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
 export default function Home() {
   const router = useRouter();
-  const [name, setName] = useState("Guest");
+  const nameInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
 
   useEffect(() => {
     const saved = localStorage.getItem("drawx-name");
-    if (saved) setName(saved);
+    if (saved && nameInput.current) nameInput.current.value = saved;
   }, []);
 
   async function createBoard() {
-    const trimmed = name.trim().slice(0, 24) || "Guest";
+    const trimmed = nameInput.current?.value.trim().slice(0, 24) || "Guest";
     localStorage.setItem("drawx-name", trimmed);
     setPending(true);
     setError("");
@@ -46,9 +46,9 @@ export default function Home() {
         </label>
         <input
           id="name"
-          value={name}
+          defaultValue="Guest"
           maxLength={24}
-          onChange={(event) => setName(event.target.value)}
+          ref={nameInput}
           className="mt-2 w-full rounded-lg bg-zinc-800 px-3 py-2 outline-none ring-1 ring-white/10 focus:ring-white/30"
         />
         {error ? <p className="mt-3 text-sm text-rose-300">{error}</p> : null}
